@@ -22,6 +22,10 @@ class Settings(BaseSettings):
     # Simulation Engine
     SIMULATION_ENGINE_PATH: str = ""  # 절대경로: C:/Users/user/simulation
 
+    # Simulation Cache
+    # True이면 data/output/{store}_before|after 폴더가 존재할 때 실제 연산을 건너뜀
+    ENABLE_SIMULATION_CACHE: bool = False
+
     # CORS
     # 명시 허용 origin 목록.
     # 환경변수: CORS_ALLOWED_ORIGINS='["http://localhost:3000","https://example.vercel.app"]'
