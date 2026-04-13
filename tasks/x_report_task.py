@@ -1,30 +1,20 @@
 """
 X-Report 생성 Background Task
-GPT 기반 X-Report 생성 후 DB 직접 저장
 
 Celery 제거 — FastAPI asyncio.create_task() 로 직접 실행.
-동기 GPT/HTTP 호출은 asyncio.to_thread() 로 래핑한다.
+LLM 호출 / 전략 파싱 / DB 저장은 x_report_service.create_x_report() 에 위임.
+x_report_task 는 TX1(job PROCESSING) → 위임 → 에러시 TX3(job FAILED) 만 담당하는 경량 오케스트레이터.
 """
-import os
-import json
-import asyncio
-import requests
 import traceback
-from typing import Dict, Any, List, Optional
-from openai import OpenAI
+from typing import Dict, Any, Optional
 import openai  # For exceptions
 
-from app.core.config import settings
-
-# DB 직접 접근을 위한 imports
 from app.db.session import get_async_session
 from app.repositories.job_repo import JobRepo
-from app.repositories.store_repo import StoreRepo
-from app.repositories.snapshot_repo import SnapshotRepo
 from app.models.job import JobStatus
 
-# 단일 저장 진입점
-from app.services.x_report_service import generate_or_get_x_report
+# 단일 서비스 진입점 (LLM 호출 + DB 저장 통합)
+from app.services.x_report_service import create_x_report as _service_create_x_report
 
 
 # ──────────────────────────────────────────────────────────
@@ -203,131 +193,56 @@ async def generate_x_report(
     force_regenerate: bool = False,
 ) -> Dict[str, Any]:
     """
-    X-Report 생성 Background Task.
+    X-Report 생성 Background Task — 경량 오케스트레이터.
 
     asyncio.create_task(generate_x_report(...)) 로 호출한다.
-    동기 GPT/HTTP 호출은 asyncio.to_thread() 로 스레드 풀에서 실행한다.
-
-    Args:
-        job_id: Job ID
-        store_id: Store UUID (fetch_store_data 용)
-        store_source_id: 매장 소스 ID (DB 조회 용)
-        store_name: 매장 이름
-        snapshot_version: 스냅샷 버전
-        prompt_id: 프롬프트 ID
-        force_regenerate: True 이면 기존 SUCCEEDED 결과도 덮어씀
-
-    Returns:
-        생성된 X-Report 정보 {id, store_id, snapshot_id, prompt_id, status, cached}
+    LLM 호출 / 전략 파싱 / DB 저장은 x_report_service.create_x_report() 에 위임.
+    HTTP self-call(fetch_store_data) 완전 제거 — DB 직접 접근.
+    strategies 테이블은 llm_gpt_provider 에서 있는 SSOT로부터 동기화됨.
     """
     print(f"[START] Generating X-Report for store={store_name}, job_id={job_id}")
-
-    # 변수 초기화 (try 밖에서 선언하여 except 블록에서 접근 가능)
-    report_text = None
-
     try:
         # ──────────────────────────────────────────────────────────
         # [TX1] Job 상태 → PROCESSING (독립 트랜잭션)
         # ──────────────────────────────────────────────────────────
         await _update_job_processing_async(job_id)
 
-        # OpenAI API Key 확인
-        api_key = settings.OPENAI_API_KEY
-        if not api_key:
-            raise ValueError("OPENAI_API_KEY not set in settings")
-
-        client = OpenAI(api_key=api_key)
-
         # ──────────────────────────────────────────────────────────
-        # [외부 API 호출] GPT 분석 및 Report 생성 (트랜잭션 외부)
-        # 동기 함수는 asyncio.to_thread() 로 스레드 풀에서 실행
+        # [TX2] x_report_service 단일 진입점에 LLM + DB 저장 위임
+        # - store_json 로드 / store_data 조립 / LLM 호출은 service가 담당
+        # - strategies, radar_data, keywords 포함 데이터 DB 동기화 (SSOT)
+        # - job COMPLETED 마킹까지 service가 한번에 수행
         # ──────────────────────────────────────────────────────────
+        async with get_async_session() as session:
+            result = await _service_create_x_report(
+                session=session,
+                store_source_id=store_source_id,
+                store_name=store_name,
+                snapshot_version=snapshot_version,
+                prompt_id=prompt_id,
+                force_regenerate=force_regenerate,
+                job_id=job_id,
+            )
 
-        # Step 1: 매장 데이터 조회 (백엔드 API - HTTP)
-        print("[1/4] Fetching store data from backend...")
-        store_data = await asyncio.to_thread(fetch_store_data, store_id, snapshot_version)
-
-        # Step 2: GPT 분석 (Temperature 0.1)
-        print("[2/4] GPT analysis...")
-        analysis_result = await asyncio.to_thread(call_gpt_analysis, client, store_data, store_name)
-
-        # Step 3: X-Report 생성 (Temperature 0.7, JSON-only)
-        print("[3/4] GPT X-Report generation (JSON mode)...")
-        report_text, model_meta = await asyncio.to_thread(
-            call_gpt_report, client, store_data, store_name, analysis_result
-        )
-        print(f"[INFO] GPT response: model={model_meta.get('model')}, tokens={model_meta.get('total_tokens', 'N/A')}")
-
-        # Step 4: 9개 전략 추출 (JSON-first → 텍스트 fallback)
-        print("[4/4] Extracting strategies (JSON-first parser)...")
-        strategies = extract_solutions(report_text)
-
-        # ──────────────────────────────────────────────────────────
-        # [TX2] 단일 서비스 진입점으로 저장 (캐시/재생성/IntegrityError 흡수)
-        # generate_or_get_x_report() 가 job COMPLETED 처리까지 담당
-        # ──────────────────────────────────────────────────────────
-        print("[5/5] Saving via service (unified entry point)...")
-        result = await _save_via_service(
-            job_id=job_id,
-            store_source_id=store_source_id,
-            snapshot_version=snapshot_version,
-            prompt_id=prompt_id,
-            report_payload={
-                "content_text": report_text,
-                "config_json": {"analysis_log": analysis_result},
-                "model_meta": model_meta,
-            },
-            strategies_payload=strategies,
-            force_regenerate=force_regenerate,
-        )
-
+        report = result["report"]
         cached_label = " [CACHE HIT]" if result.get("cached") else ""
-        print(f"[SUCCESS] X-Report saved: report_id={result.get('id')}{cached_label}")
-        return result
+        print(f"[SUCCESS] X-Report saved: report_id={report.id}{cached_label}")
+        return {
+            "id": report.id,
+            "cached": result.get("cached", False),
+        }
 
     except ValueError as e:
-        # ──────────────────────────────────────────────────────────
-        # [A] ValueError: 전략 파싱 오류
-        # ──────────────────────────────────────────────────────────
         error_msg = format_error_message(
-            error_code="STRATEGY_PARSE_COUNT_MISMATCH",
+            error_code="VALUE_ERROR",
             message=str(e),
-            context=report_text[:500] if report_text else "No report text generated"
+            context=traceback.format_exc()[:500]
         )
         await _update_job_failed_async(job_id, error_msg)
         print(f"[FAILED] ValueError: {e}")
         raise
 
-    except requests.Timeout as e:
-        # ──────────────────────────────────────────────────────────
-        # [B-1] Timeout
-        # ──────────────────────────────────────────────────────────
-        error_msg = format_error_message(
-            error_code="BACKEND_TIMEOUT",
-            message=f"Backend API timeout: {str(e)}",
-            context=f"URL: {e.request.url if hasattr(e, 'request') else 'N/A'}"
-        )
-        await _update_job_failed_async(job_id, error_msg)
-        print(f"[FAILED] Timeout: {e}")
-        raise
-
-    except requests.HTTPError as e:
-        # ──────────────────────────────────────────────────────────
-        # [B-2] HTTPError
-        # ──────────────────────────────────────────────────────────
-        error_msg = format_error_message(
-            error_code="BACKEND_API_ERROR",
-            message=f"Backend API error: {e.response.status_code if e.response else 'N/A'} - {str(e)}",
-            context=f"URL: {e.request.url if hasattr(e, 'request') else 'N/A'}"
-        )
-        await _update_job_failed_async(job_id, error_msg)
-        print(f"[FAILED] HTTPError: {e}")
-        raise
-
     except openai.APIError as e:
-        # ──────────────────────────────────────────────────────────
-        # [B-3] OpenAI APIError
-        # ──────────────────────────────────────────────────────────
         error_msg = format_error_message(
             error_code="LLM_API_ERROR",
             message=f"OpenAI API error: {str(e)}",
@@ -338,9 +253,6 @@ async def generate_x_report(
         raise
 
     except Exception as e:
-        # ──────────────────────────────────────────────────────────
-        # [C] 기타 모든 예외
-        # ──────────────────────────────────────────────────────────
         error_msg = format_error_message(
             error_code="UNKNOWN_ERROR",
             message=f"Unexpected error: {type(e).__name__} - {str(e)}",

@@ -87,12 +87,15 @@ async def create_x_report(
     snapshot_version: str,
     prompt_id: str,
     force_regenerate: bool = False,
+    job_id: Optional[int] = None,
 ) -> dict:
     """
     Returns {"report": XReport ORM obj, "cached": bool} or raises ValueError.
 
-    Persistence는 generate_or_get_x_report() 단일 진입점에 위임한다.
-    이 함수는 Store/Snapshot 해석 + LLM 호출만 담당한다.
+    API 경로와 job queue 경로(x_report_task.py) 양쪽에서 진입 가능.
+    LLM 호출은 llm_gpt_provider.generate_x_report_gpt()에 위임 (SSOT).
+    strategies_payload는 llm_gpt_provider의 반환값으로부터 직접 추출 ─
+    config_json.categories와 항상 동기화됨.
     """
     store_repo = StoreRepo(session)
     snap_repo = SnapshotRepo(session)
@@ -172,11 +175,13 @@ async def create_x_report(
         llm_result = await generate_x_report_gpt(
             store.store_name, store_data, prompt_id, precomputed_radar=precomputed_radar
         )
-        strategies_raw = []  # solutions stored in config_json.categories (P1 path)
+        # SSOT: llm_gpt_provider가 반환한 strategies를 그대로 사용
+        # config_json.categories와 동일 소스(_build_categories_flat)에서 파생 → 항상 동기화
+        strategies_payload = llm_result.get("strategies", [])
     except Exception as exc:
         logger.warning("gpt_provider_failed_fallback_to_mock: %s", exc)
         llm_result = _mock_generate(merged_input, prompt_id)
-        strategies_raw = llm_result["config_json"].get("strategies", [])
+        strategies_payload = llm_result["config_json"].get("strategies", [])
 
     # ── persist via unified entry point ─────────────────
     report, cached = await generate_or_get_x_report(
@@ -189,9 +194,9 @@ async def create_x_report(
             "config_json": llm_result["config_json"],
             "model_meta": llm_result["model_meta"],
         },
-        strategies_payload=strategies_raw,
+        strategies_payload=strategies_payload,
         force_regenerate=force_regenerate,
-        job_id=None,  # API 경로는 Celery job 없음
+        job_id=job_id,  # job queue 경로: job_id 전달 시 job 상태도 함께 업데이트
     )
 
     logger.info("x_report_generated", extra={"extra_fields": {

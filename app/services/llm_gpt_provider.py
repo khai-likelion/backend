@@ -262,5 +262,8 @@ async def generate_x_report_gpt(
     return {
         "content_text": analysis,
         "config_json": config_json,
+        # strategies: DB strategies 테이블에 직접 삽입 가능한 포맷 (SSOT)
+        # config_json["categories"]와 항상 동기화됨 — 동일 _build_categories_flat() 결과
+        "strategies": config_json["categories"],
         "model_meta": model_meta,
     }
