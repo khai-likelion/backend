@@ -3,15 +3,16 @@ X-Report 생성 Background Task
 GPT 기반 X-Report 생성 후 DB 직접 저장
 
 Celery 제거 — FastAPI asyncio.create_task() 로 직접 실행.
-LLM 호출은 llm_gpt_provider.generate_x_report_gpt() 에 위임한다.
+동기 GPT/HTTP 호출은 asyncio.to_thread() 로 래핑한다.
 """
+import os
 import json
 import asyncio
+import requests
 import traceback
 from typing import Dict, Any, List, Optional
+from openai import OpenAI
 import openai  # For exceptions
-
-from app.services.llm_gpt_provider import generate_x_report_gpt
 
 from app.core.config import settings
 
@@ -205,12 +206,11 @@ async def generate_x_report(
     X-Report 생성 Background Task.
 
     asyncio.create_task(generate_x_report(...)) 로 호출한다.
-    LLM 호출은 llm_gpt_provider.generate_x_report_gpt() 에 위임한다.
-    (비동기 네이티브 AsyncOpenAI, radar_data/keywords 포함 풍부한 출력)
+    동기 GPT/HTTP 호출은 asyncio.to_thread() 로 스레드 풀에서 실행한다.
 
     Args:
         job_id: Job ID
-        store_id: Store UUID (x_report_service store 조회 용)
+        store_id: Store UUID (fetch_store_data 용)
         store_source_id: 매장 소스 ID (DB 조회 용)
         store_name: 매장 이름
         snapshot_version: 스냅샷 버전
@@ -222,43 +222,62 @@ async def generate_x_report(
     """
     print(f"[START] Generating X-Report for store={store_name}, job_id={job_id}")
 
+    # 변수 초기화 (try 밖에서 선언하여 except 블록에서 접근 가능)
+    report_text = None
+
     try:
         # ──────────────────────────────────────────────────────────
         # [TX1] Job 상태 → PROCESSING (독립 트랜잭션)
         # ──────────────────────────────────────────────────────────
         await _update_job_processing_async(job_id)
 
+        # OpenAI API Key 확인
+        api_key = settings.OPENAI_API_KEY
+        if not api_key:
+            raise ValueError("OPENAI_API_KEY not set in settings")
+
+        client = OpenAI(api_key=api_key)
+
         # ──────────────────────────────────────────────────────────
-        # [외부 API 호출] llm_gpt_provider에 LLM 호출 위임 (트랜잭션 외부)
-        # - 비동기 네이티브 AsyncOpenAI 사용
-        # - 분석(Step1) + 리포트 생성(Step2) 포함
-        # - 반환값: {content_text, config_json(categories+radar_data+keywords), model_meta}
+        # [외부 API 호출] GPT 분석 및 Report 생성 (트랜잭션 외부)
+        # 동기 함수는 asyncio.to_thread() 로 스레드 풀에서 실행
         # ──────────────────────────────────────────────────────────
-        print("[1/2] Calling LLM provider (analysis + report generation)...")
-        llm_result = await generate_x_report_gpt(
-            store_name=store_name,
-            store_data={"store_name": store_name},  # 기본 컨텍스트; x_report_service 경로와 달리 store_json 없음
-            prompt_id=prompt_id,
+
+        # Step 1: 매장 데이터 조회 (백엔드 API - HTTP)
+        print("[1/4] Fetching store data from backend...")
+        store_data = await asyncio.to_thread(fetch_store_data, store_id, snapshot_version)
+
+        # Step 2: GPT 분석 (Temperature 0.1)
+        print("[2/4] GPT analysis...")
+        analysis_result = await asyncio.to_thread(call_gpt_analysis, client, store_data, store_name)
+
+        # Step 3: X-Report 생성 (Temperature 0.7, JSON-only)
+        print("[3/4] GPT X-Report generation (JSON mode)...")
+        report_text, model_meta = await asyncio.to_thread(
+            call_gpt_report, client, store_data, store_name, analysis_result
         )
-        print(
-            f"[INFO] LLM done: model={llm_result['model_meta'].get('model')}, "
-            f"tokens={llm_result['model_meta'].get('total_tokens', 'N/A')}, "
-            f"latency={llm_result['model_meta'].get('latency_ms', 'N/A')}ms"
-        )
+        print(f"[INFO] GPT response: model={model_meta.get('model')}, tokens={model_meta.get('total_tokens', 'N/A')}")
+
+        # Step 4: 9개 전략 추출 (JSON-first → 텍스트 fallback)
+        print("[4/4] Extracting strategies (JSON-first parser)...")
+        strategies = extract_solutions(report_text)
 
         # ──────────────────────────────────────────────────────────
         # [TX2] 단일 서비스 진입점으로 저장 (캐시/재생성/IntegrityError 흡수)
         # generate_or_get_x_report() 가 job COMPLETED 처리까지 담당
-        # strategies_payload=[] : 전략은 config_json.categories(P1 포맷)에 포함
         # ──────────────────────────────────────────────────────────
-        print("[2/2] Saving via service (unified entry point)...")
+        print("[5/5] Saving via service (unified entry point)...")
         result = await _save_via_service(
             job_id=job_id,
             store_source_id=store_source_id,
             snapshot_version=snapshot_version,
             prompt_id=prompt_id,
-            report_payload=llm_result,
-            strategies_payload=[],  # P1 포맷: strategies는 config_json.categories에 포함
+            report_payload={
+                "content_text": report_text,
+                "config_json": {"analysis_log": analysis_result},
+                "model_meta": model_meta,
+            },
+            strategies_payload=strategies,
             force_regenerate=force_regenerate,
         )
 
@@ -268,20 +287,46 @@ async def generate_x_report(
 
     except ValueError as e:
         # ──────────────────────────────────────────────────────────
-        # [A] ValueError: 설정 오류 등
+        # [A] ValueError: 전략 파싱 오류
         # ──────────────────────────────────────────────────────────
         error_msg = format_error_message(
-            error_code="VALUE_ERROR",
+            error_code="STRATEGY_PARSE_COUNT_MISMATCH",
             message=str(e),
-            context=traceback.format_exc()[:500]
+            context=report_text[:500] if report_text else "No report text generated"
         )
         await _update_job_failed_async(job_id, error_msg)
         print(f"[FAILED] ValueError: {e}")
         raise
 
+    except requests.Timeout as e:
+        # ──────────────────────────────────────────────────────────
+        # [B-1] Timeout
+        # ──────────────────────────────────────────────────────────
+        error_msg = format_error_message(
+            error_code="BACKEND_TIMEOUT",
+            message=f"Backend API timeout: {str(e)}",
+            context=f"URL: {e.request.url if hasattr(e, 'request') else 'N/A'}"
+        )
+        await _update_job_failed_async(job_id, error_msg)
+        print(f"[FAILED] Timeout: {e}")
+        raise
+
+    except requests.HTTPError as e:
+        # ──────────────────────────────────────────────────────────
+        # [B-2] HTTPError
+        # ──────────────────────────────────────────────────────────
+        error_msg = format_error_message(
+            error_code="BACKEND_API_ERROR",
+            message=f"Backend API error: {e.response.status_code if e.response else 'N/A'} - {str(e)}",
+            context=f"URL: {e.request.url if hasattr(e, 'request') else 'N/A'}"
+        )
+        await _update_job_failed_async(job_id, error_msg)
+        print(f"[FAILED] HTTPError: {e}")
+        raise
+
     except openai.APIError as e:
         # ──────────────────────────────────────────────────────────
-        # [B] OpenAI APIError
+        # [B-3] OpenAI APIError
         # ──────────────────────────────────────────────────────────
         error_msg = format_error_message(
             error_code="LLM_API_ERROR",
