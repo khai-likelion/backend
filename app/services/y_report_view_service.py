@@ -223,13 +223,78 @@ def _build_overview(sections: Dict[str, Any]) -> YOverview:
     )
 
 
-def _build_keywords(sections: Dict[str, Any]) -> YKeywords:
-    """keywords: sim_to_y는 현재 워드클라우드 이미지만 생성, JSON에 저장 안 함.
+_KW_STOPWORDS = {
+    "이게", "그게", "이건", "저는", "그냥", "진짜", "정말", "너무", "여기", "근데",
+    "그래서", "아직", "이미", "다시", "하지만", "그리고", "그런데", "그래도", "그것",
+    "이것", "저것", "것도", "것이", "있어", "없어", "좋아", "좋은", "같은", "같아",
+    "인데", "에서", "으로", "에서", "하고", "이랑", "하다", "했다", "이다",
+}
 
-    TODO: sim_to_y.py가 keywords 데이터를 metrics_summary에 추가하면 여기서 파싱.
-    현재는 항상 빈 리스트 반환.
+
+def _keywords_from_csv(output_dir: str, target_store: str) -> List[YKeywordItem]:
+    """시뮬레이션 CSV의 comment 컬럼에서 단어 빈도를 추출한다."""
+    import re
+    from collections import Counter
+    from pathlib import Path
+
+    if not output_dir:
+        return []
+
+    base = Path(output_dir)
+    csv_path = base / "simulation_result.csv"
+    if not csv_path.exists():
+        csv_path = base / "visit_log.csv"
+    if not csv_path.exists():
+        logger.warning("[keywords_csv] CSV not found: %s", output_dir)
+        return []
+
+    try:
+        import pandas as pd
+        df = pd.read_csv(csv_path, encoding="utf-8-sig")
+
+        if "comment" not in df.columns:
+            logger.warning("[keywords_csv] 'comment' column missing: %s", csv_path)
+            return []
+
+        visit_df = df[df["decision"] == "visit"] if "decision" in df.columns else df
+        if target_store and "visited_store" in df.columns:
+            visit_df = visit_df[visit_df["visited_store"] == target_store]
+
+        comments = visit_df["comment"].dropna().tolist()
+        logger.info("[keywords_csv] store=%r dir=%s comments=%d", target_store, output_dir, len(comments))
+        if not comments:
+            return []
+
+        counter: Counter = Counter()
+        for comment in comments:
+            words = re.split(r"[\s,\.!?~\(\)\"']+", str(comment))
+            for w in words:
+                w = w.strip()
+                if len(w) >= 2 and w not in _KW_STOPWORDS:
+                    counter[w] += 1
+
+        top = counter.most_common(20)
+        result = [YKeywordItem(text=t, weight=float(c)) for t, c in top if c >= 2]
+        logger.info("[keywords_csv] extracted %d keywords (top: %s)", len(result),
+                    [t for t, _ in top[:3]])
+        return result
+    except Exception as exc:
+        logger.exception("[keywords_csv] failed for %s: %s", output_dir, exc)
+        return []
+
+
+def _build_keywords(
+    sections: Dict[str, Any],
+    sim_output: Optional[Dict[str, Any]] = None,
+) -> YKeywords:
+    """keywords 워드클라우드 데이터 빌더.
+
+    우선순위:
+      1) sections["keywords"] — sim_to_y가 직접 내보낸 keyword JSON (미래 대비)
+      2) CSV comment 파싱    — 에이전트 리뷰 텍스트에서 단어 빈도 추출
+      3) sections["purpose"] — 방문 목적 비율 (fallback)
     """
-    # 미래 대비: "keywords" 섹션이 추가될 경우
+    # 1순위: keywords 섹션 직접 파싱
     kw = sections.get("keywords")
     if isinstance(kw, dict):
         def _parse(raw: Any) -> List[YKeywordItem]:
@@ -244,6 +309,40 @@ def _build_keywords(sections: Dict[str, Any]) -> YKeywords:
                         result.append(YKeywordItem(text=text, weight=weight))
             return result
         return YKeywords(sim1=_parse(kw.get("sim1")), sim2=_parse(kw.get("sim2")))
+
+    # 2순위: CSV comment 텍스트 → 단어 빈도 키워드
+    if sim_output:
+        target_store = str(sim_output.get("target_store") or "")
+        before_meta = sim_output.get("before") or {}
+        after_meta  = sim_output.get("after")  or {}
+        before_dir = str(before_meta.get("output_dir") or "") if isinstance(before_meta, dict) else ""
+        after_dir  = str(after_meta.get("output_dir")  or "") if isinstance(after_meta,  dict) else ""
+        logger.info("[keywords] target=%r before_dir=%s after_dir=%s", target_store, before_dir, after_dir)
+
+        sim1_csv = _keywords_from_csv(before_dir, target_store)
+        sim2_csv = _keywords_from_csv(after_dir, target_store)
+        if sim1_csv or sim2_csv:
+            return YKeywords(sim1=sim1_csv, sim2=sim2_csv)
+
+    # 3순위: purpose ratio → 방문 목적 키워드 (CSV 경로 없을 때 fallback)
+    pur = sections.get("purpose") or {}
+    rb = pur.get("purpose_ratio_before") or {}
+    ra = pur.get("purpose_ratio_after") or {}
+
+    def _from_ratio(d: dict) -> List[YKeywordItem]:
+        items = []
+        for k, v in d.items():
+            text = str(k).strip()
+            weight = _safe_float(v)
+            if text and weight > 0:
+                items.append(YKeywordItem(text=text, weight=weight))
+        return sorted(items, key=lambda x: -x.weight)
+
+    sim1_purpose = _from_ratio(rb)
+    sim2_purpose = _from_ratio(ra)
+    if sim1_purpose or sim2_purpose:
+        return YKeywords(sim1=sim1_purpose, sim2=sim2_purpose)
+
     return YKeywords(sim1=[], sim2=[])
 
 
@@ -435,40 +534,48 @@ def _build_radar(sections: Dict[str, Any]) -> List[YRadarBenchmarkItem]:
     """radar: [{metric, unit, targetBefore, targetAfter, comp1-3}].
 
     섹션 키: "radar" (구조는 analysis_7_radar_chart()에 따라 가변)
-    현재는 데이터 없으면 빈 리스트.
     """
     radar = sections.get("radar") or {}
     if not isinstance(radar, dict) or not radar:
         return []
 
-    # top_stores + target_metrics_before/after 구조
-    top_stores = radar.get("top_stores") or []
-    tm_before  = radar.get("target_metrics_before") or {}
-    tm_after   = radar.get("target_metrics_after")  or {}
+    top_stores    = radar.get("top_stores") or []
+    target_store  = radar.get("target_store") or ""
+    tm_before     = radar.get("target_metrics_before") or {}
+    tm_after      = radar.get("target_metrics_after")  or {}
+    store_metrics = radar.get("store_metrics") or {}
 
-    if not top_stores and not tm_before:
+    if not tm_before and not tm_after:
         return []
 
-    # 레이더 축 후보: target_metrics의 키
-    metrics = list(tm_before.keys() or tm_after.keys())
+    metrics = list((tm_before or tm_after).keys())
     if not metrics:
         return []
 
-    # 경쟁사 지표
-    comp_names = [s.get("store_name", "") if isinstance(s, dict) else str(s) for s in top_stores[:3]]
-    comp_metrics_list = [
-        (s.get("metrics") or {}) if isinstance(s, dict) else {}
-        for s in top_stores[:3]
-    ]
+    # 경쟁사 = top_stores에서 target_store 제외 (최대 3개)
+    comp_stores = [s for s in top_stores if s != target_store][:3]
+    while len(comp_stores) < 3:
+        comp_stores.append("")
+
+    _UNITS = {
+        "visits":       "명",
+        "avg_rating":   "점",
+        "revisit_rate": "%",
+        "avg_price":    "원",
+        "review_count": "명",
+        "satisfaction": "%",
+        "z_gen_ratio":  "%",
+    }
 
     result = []
     for m in metrics:
-        comp_vals = [_safe_float(cm.get(m, 0.0)) for cm in comp_metrics_list]
-        while len(comp_vals) < 3:
-            comp_vals.append(0.0)
+        comp_vals = [
+            _safe_float(store_metrics.get(s, {}).get(m, 0.0)) if s else 0.0
+            for s in comp_stores
+        ]
         result.append(YRadarBenchmarkItem(
             metric=str(m),
-            unit="",
+            unit=_UNITS.get(m, ""),
             targetBefore=_safe_float(tm_before.get(m, 0.0)),
             targetAfter=_safe_float(tm_after.get(m, 0.0)),
             comp1=comp_vals[0],
@@ -481,11 +588,10 @@ def _build_radar(sections: Dict[str, Any]) -> List[YRadarBenchmarkItem]:
 def _build_radar_stores(sections: Dict[str, Any]) -> Optional[YRadarStores]:
     """radarStores: {comp1, comp2, comp3} 경쟁사명."""
     radar = sections.get("radar") or {}
-    top_stores = radar.get("top_stores") or []
-    names = [
-        (s.get("store_name", "") if isinstance(s, dict) else str(s))
-        for s in top_stores[:3]
-    ]
+    top_stores   = radar.get("top_stores") or []
+    target_store = radar.get("target_store") or ""
+    # target_store 제외한 경쟁사만 추출
+    names = [s for s in top_stores if s != target_store][:3]
     while len(names) < 3:
         names.append("")
     if any(names):
@@ -550,14 +656,33 @@ def _build_crosstab(sections: Dict[str, Any]) -> Optional[YCrosstab]:
       - generations: [str]
       - purposes:    [str]
       - sim2:        [[float, ...], ...]  (세대×목적 크로스탭 after 기준)
+        또는 crosstab_pct_after: {col: {row: val}} (DataFrame.to_dict() 형식)
     """
     ct = sections.get("crosstab") or {}
     if not isinstance(ct, dict) or not ct:
         return None
+
+    generations = ct.get("generations") or []
+    purposes    = ct.get("purposes") or []
+
+    # sim2가 직접 2D list로 제공된 경우
+    sim2 = ct.get("sim2")
+    if sim2 is None:
+        # 시뮬레이션이 DataFrame.to_dict() 형식으로 반환하는 경우
+        # {purpose: {generation: pct}, ...} → [[pct, ...], ...]
+        pct_after = ct.get("crosstab_pct_after") or {}
+        if pct_after and generations and purposes:
+            sim2 = [
+                [round(float(pct_after.get(p, {}).get(g, 0.0)), 1) for p in purposes]
+                for g in generations
+            ]
+        else:
+            sim2 = []
+
     return YCrosstab(
-        generations=ct.get("generations") or [],
-        purposes=ct.get("purposes") or [],
-        sim2=ct.get("sim2") or [],
+        generations=generations,
+        purposes=purposes,
+        sim2=sim2,
     )
 
 
@@ -716,6 +841,8 @@ async def build_y_report_view(
     Raises:
         ValueError("[YREPORT_PARSE_ERROR]") — 파싱 실패 + markdown 없음 (router → 500)
     """
+    from app.repositories.simulation_repo import SimulationRepo
+
     repo = YReportRepo(session)
     report = await repo.get_by_id(report_id)
     if report is None:
@@ -731,6 +858,13 @@ async def build_y_report_view(
 
     sections: Dict[str, Any] = _get_sections(output) if output is not None else {}
 
+    # 시뮬레이션 output_json에서 top10_stores 로드 (키워드 소스)
+    sim_output: Dict[str, Any] = {}
+    if report.simulation_id:
+        sim = await SimulationRepo(session).get_by_id(report.simulation_id)
+        if sim and sim.output_json:
+            sim_output = sim.output_json
+
     data: Dict[str, Any] = {
         "id":               report.id,
         "store_source_id":  report.store_source_id,
@@ -738,7 +872,7 @@ async def build_y_report_view(
         "x_report_id":      report.x_report_id,
         "status":           report.status,
         "overview":         _build_overview(sections) if sections else _default_overview(),
-        "keywords":         _build_keywords(sections),
+        "keywords":         _build_keywords(sections, sim_output),
         "rating_distribution": _build_rating_distribution(sections),
         "rating_summary":   _build_rating_summary(sections),
         "hourly_traffic":   _build_hourly_traffic(sections),
